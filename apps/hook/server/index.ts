@@ -84,7 +84,8 @@ import {
   handleGoalSetupServerReady,
 } from "@plannotator/server/goal-setup";
 import { type DiffType, detectManagedVcs, prepareLocalReviewDiff, gitRuntime } from "@plannotator/server/vcs";
-import { loadConfig, resolveDefaultDiffType, resolveUseJina, resolveSharingEnabled } from "@plannotator/shared/config";
+import { loadConfig, resolveDefaultDiffType, resolveUseJina, resolveSharingEnabled, resolveReuseDecisions } from "@plannotator/shared/config";
+import { loadPlanDecision, savePlanDecision } from "@plannotator/shared/storage";
 import { parseReviewArgs } from "@plannotator/shared/review-args";
 import {
   normalizeGoalSetupBundle,
@@ -301,6 +302,9 @@ process.once("SIGTERM", () => process.exit(143));
 
 // Check if URL sharing is enabled (default: true)
 const sharingEnabled = resolveSharingEnabled(loadConfig());
+
+// Reuse a recorded decision for an identical resubmitted plan (default: false)
+const reuseDecisions = resolveReuseDecisions(loadConfig());
 
 // Custom share portal URL for self-hosting
 const shareBaseUrl = process.env.PLANNOTATOR_SHARE_URL || undefined;
@@ -1837,35 +1841,58 @@ if (args[0] === "sessions") {
     }
 
     const planProject = (await detectProjectName()) ?? "_unknown";
-    const server = await startPlannotatorServer({
-      plan: latestPlan.text,
-      origin: "codex",
-      sharingEnabled,
-      shareBaseUrl,
-      pasteApiUrl,
-      htmlContent: planHtmlContent,
-      onReady: async (url, isRemote, port) => {
-        handleServerReady(url, isRemote, port);
+    const reuseSessionId =
+      process.env.CODEX_THREAD_ID || (typeof rolloutPath === "string" ? rolloutPath : "");
 
-        if (isRemote && sharingEnabled) {
-          await writeRemoteShareLink(latestPlan.text, shareBaseUrl, "review the plan", "plan only").catch(() => {});
-        }
-      },
-    });
+    // Reuse a prior approval for an identical plan in this session instead of
+    // re-opening a review (e.g. a Stop hook firing on a bookkeeping-only turn).
+    const priorDecision = reuseDecisions
+      ? loadPlanDecision(planProject, reuseSessionId, latestPlan.text)
+      : null;
 
-    registerSession({
-      pid: process.pid,
-      port: server.port,
-      url: server.url,
-      mode: "plan",
-      project: planProject,
-      startedAt: new Date().toISOString(),
-      label: `plan-${planProject}`,
-    });
+    let result: { approved: boolean; feedback?: string; permissionMode?: string };
+    if (priorDecision) {
+      console.error(
+        `plannotator: reusing approved decision for unchanged plan (hash=${priorDecision.hash} decidedAt=${priorDecision.decidedAt})`
+      );
+      result = { approved: true };
+    } else {
+      const server = await startPlannotatorServer({
+        plan: latestPlan.text,
+        origin: "codex",
+        sharingEnabled,
+        shareBaseUrl,
+        pasteApiUrl,
+        htmlContent: planHtmlContent,
+        onReady: async (url, isRemote, port) => {
+          handleServerReady(url, isRemote, port);
 
-    const result = await server.waitForDecision();
-    await Bun.sleep(1500);
-    server.stop();
+          if (isRemote && sharingEnabled) {
+            await writeRemoteShareLink(latestPlan.text, shareBaseUrl, "review the plan", "plan only").catch(() => {});
+          }
+        },
+      });
+
+      registerSession({
+        pid: process.pid,
+        port: server.port,
+        url: server.url,
+        mode: "plan",
+        project: planProject,
+        startedAt: new Date().toISOString(),
+        label: `plan-${planProject}`,
+      });
+
+      result = await server.waitForDecision();
+      await Bun.sleep(1500);
+      server.stop();
+
+      if (reuseDecisions) {
+        savePlanDecision(planProject, reuseSessionId, latestPlan.text, {
+          approved: result.approved,
+        });
+      }
+    }
 
     if (result.approved) {
       console.log("{}");
@@ -1914,42 +1941,70 @@ if (args[0] === "sessions") {
 
   const planProject = (await detectProjectName()) ?? "_unknown";
 
-  // Start the plan review server
-  const server = await startPlannotatorServer({
-    plan: planContent,
-    origin: isGemini ? "gemini-cli" : detectedOrigin,
-    permissionMode,
-    sharingEnabled,
-    shareBaseUrl,
-    pasteApiUrl,
-    htmlContent: planHtmlContent,
-    onReady: async (url, isRemote, port) => {
-      handleServerReady(url, isRemote, port);
+  // session_id is a documented PermissionRequest field; transcript_path (also
+  // documented and session-stable) is a defensive fallback.
+  const reuseSessionId =
+    (typeof event.session_id === "string" && event.session_id) ||
+    (typeof event.transcript_path === "string" && event.transcript_path) ||
+    "";
 
-      if (isRemote && sharingEnabled) {
-        await writeRemoteShareLink(planContent, shareBaseUrl, "review the plan", "plan only").catch(() => {});
-      }
-    },
-  });
+  // Reuse a prior approval for an identical plan in this session instead of
+  // re-opening a review (e.g. ExitPlanMode re-firing for an unchanged plan).
+  const priorDecision = reuseDecisions
+    ? loadPlanDecision(planProject, reuseSessionId, planContent)
+    : null;
 
-  registerSession({
-    pid: process.pid,
-    port: server.port,
-    url: server.url,
-    mode: "plan",
-    project: planProject,
-    startedAt: new Date().toISOString(),
-    label: `plan-${planProject}`,
-  });
+  let result: { approved: boolean; feedback?: string; permissionMode?: string };
+  if (priorDecision) {
+    console.error(
+      `plannotator: reusing approved decision for unchanged plan (hash=${priorDecision.hash} decidedAt=${priorDecision.decidedAt})`
+    );
+    result = { approved: true, permissionMode: priorDecision.permissionMode };
+  } else {
+    // Start the plan review server
+    const server = await startPlannotatorServer({
+      plan: planContent,
+      origin: isGemini ? "gemini-cli" : detectedOrigin,
+      permissionMode,
+      sharingEnabled,
+      shareBaseUrl,
+      pasteApiUrl,
+      htmlContent: planHtmlContent,
+      onReady: async (url, isRemote, port) => {
+        handleServerReady(url, isRemote, port);
 
-  // Wait for user decision (blocks until approve/deny)
-  const result = await server.waitForDecision();
+        if (isRemote && sharingEnabled) {
+          await writeRemoteShareLink(planContent, shareBaseUrl, "review the plan", "plan only").catch(() => {});
+        }
+      },
+    });
 
-  // Give browser time to receive response and update UI
-  await Bun.sleep(1500);
+    registerSession({
+      pid: process.pid,
+      port: server.port,
+      url: server.url,
+      mode: "plan",
+      project: planProject,
+      startedAt: new Date().toISOString(),
+      label: `plan-${planProject}`,
+    });
 
-  // Cleanup
-  server.stop();
+    // Wait for user decision (blocks until approve/deny)
+    result = await server.waitForDecision();
+
+    // Give browser time to receive response and update UI
+    await Bun.sleep(1500);
+
+    // Cleanup
+    server.stop();
+
+    if (reuseDecisions) {
+      savePlanDecision(planProject, reuseSessionId, planContent, {
+        approved: result.approved,
+        permissionMode: result.permissionMode,
+      });
+    }
+  }
 
   // Output decision in the appropriate format for the harness
   if (isGemini) {

@@ -8,10 +8,11 @@
  */
 
 import { join, resolve, sep } from "path";
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync } from "fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync, renameSync } from "fs";
 import { sanitizeTag } from "./project";
 import { resolveUserPath } from "./resolve-file";
 import { getPlannotatorDataDir } from "./data-dir";
+import { contentHash } from "./draft";
 
 const DATA_DIR = getPlannotatorDataDir();
 
@@ -368,5 +369,111 @@ export function listProjectPlans(
     return plans.sort((a, b) => b.lastModified.localeCompare(a.lastModified));
   } catch {
     return [];
+  }
+}
+
+/**
+ * Plan Decision Reuse
+ *
+ * Records an APPROVED terminal hook decision for a plan so the same plan
+ * resubmitted within the same agent session (e.g. a Stop hook firing on a
+ * bookkeeping-only turn, or ExitPlanMode re-firing for an unchanged plan)
+ * reuses that approval instead of opening a second review, rather than
+ * interrupting the user again for a plan they just approved.
+ *
+ * Bounded on purpose so a reuse can never stand in for a review that should
+ * happen: reuse requires a real agent session id and the key includes it, so a
+ * new session never inherits an old approval; only approvals are recorded (a
+ * denial always re-opens); and any miss/corruption/mismatch falls back to
+ * opening a review.
+ *
+ * Runtime-agnostic: uses only node:fs, node:path, node:crypto (via draft).
+ */
+export interface PlanDecisionRecord {
+  approved: true;
+  permissionMode?: string;
+  project: string;
+  sessionId: string;
+  hash: string;
+  decidedAt: string;
+}
+
+function getDecisionsDir(): string {
+  // Resolve live (like getDraftDir) so a runtime PLANNOTATOR_DATA_DIR override
+  // and per-test isolation are honored.
+  const dir = join(getPlannotatorDataDir(), "decisions");
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Normalize a plan the same way codex-session's normalizePlan does. */
+function normalizePlanText(plan: string): string {
+  return plan.replace(/\r\n/g, "\n").trim();
+}
+
+/**
+ * Stable reuse key: content hash of (project, sessionId, normalized plan). The
+ * session id is part of the key, not a post-read filter, so identical plan
+ * text in a different project or a different session is a different key.
+ */
+export function planDecisionKey(project: string, sessionId: string, plan: string): string {
+  return contentHash([project, sessionId, normalizePlanText(plan)].join(" "));
+}
+
+function decisionPath(key: string): string {
+  return join(getDecisionsDir(), `${key}.json`);
+}
+
+/**
+ * Record an approved decision for a plan, scoped to project + session.
+ * No-ops without a session id, or for a denial or an empty plan (nothing that
+ * can be safely reused). Overwrites any prior record for the same key.
+ */
+export function savePlanDecision(
+  project: string,
+  sessionId: string,
+  plan: string,
+  decision: { approved: boolean; permissionMode?: string }
+): void {
+  if (!sessionId) return;
+  if (!decision.approved) return;
+  if (!normalizePlanText(plan)) return;
+  const key = planDecisionKey(project, sessionId, plan);
+  const record: PlanDecisionRecord = {
+    approved: true,
+    permissionMode: decision.permissionMode,
+    project,
+    sessionId,
+    hash: key,
+    decidedAt: new Date().toISOString(),
+  };
+  const target = decisionPath(key);
+  const tmp = `${target}.tmp.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(record), "utf-8");
+  renameSync(tmp, target);
+}
+
+/**
+ * Look up a reusable approval for an identical plan in the same project and
+ * session. Returns null on any miss — no session id, no record, wrong
+ * project/session, empty plan, or corrupt entry — so a lookup failure always
+ * falls back to opening a review, never suppresses one incorrectly.
+ */
+export function loadPlanDecision(
+  project: string,
+  sessionId: string,
+  plan: string
+): PlanDecisionRecord | null {
+  if (!sessionId) return null;
+  if (!normalizePlanText(plan)) return null;
+  const target = decisionPath(planDecisionKey(project, sessionId, plan));
+  if (!existsSync(target)) return null;
+  try {
+    const record = JSON.parse(readFileSync(target, "utf-8")) as PlanDecisionRecord;
+    if (!record || record.approved !== true) return null;
+    if (record.project !== project || record.sessionId !== sessionId) return null;
+    return record;
+  } catch {
+    return null;
   }
 }

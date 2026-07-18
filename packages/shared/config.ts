@@ -114,6 +114,14 @@ export interface PlannotatorConfig {
    */
   annotateHistory?: boolean;
   /**
+   * Reuse the recorded terminal decision for a plan when an identical plan is
+   * resubmitted (e.g. a Stop hook firing on a bookkeeping-only turn, or
+   * ExitPlanMode re-firing for an unchanged plan), instead of opening a second
+   * review session. Keyed by a content hash of the normalized plan, scoped to
+   * the project. Set to true to enable. Default: false.
+   */
+  reuseDecisions?: boolean;
+  /**
    * Inject a Plannotator Flavored Markdown reminder into every EnterPlanMode
    * call so the agent is aware it can enrich plans with code-file links,
    * callouts, tables, diagrams, task lists, and the other PFM extensions.
@@ -258,6 +266,20 @@ export function resolveAnnotateHistory(config: PlannotatorConfig): boolean {
   }
   if (config.annotateHistory !== undefined) return config.annotateHistory;
   return true;
+}
+
+/**
+ * Reuse a recorded plan decision for an identical resubmitted plan instead of
+ * opening a new review. Resolution: PLANNOTATOR_REUSE_DECISIONS env var →
+ * config.reuseDecisions → default false.
+ */
+export function resolveReuseDecisions(config: PlannotatorConfig): boolean {
+  const envVal = process.env.PLANNOTATOR_REUSE_DECISIONS;
+  if (envVal !== undefined) {
+    return envVal === "1" || envVal.toLowerCase() === "true";
+  }
+  if (config.reuseDecisions !== undefined) return config.reuseDecisions;
+  return false;
 }
 
 export function resolveUseJina(cliNoJina: boolean, config: PlannotatorConfig): boolean {
